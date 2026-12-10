@@ -72,7 +72,7 @@
         <!-- Live Cloud Host Sync Status & Config Button -->
         <button onclick="openCloudHostModal()" id="auth-sync-pill" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-semibold text-emerald-300 border border-slate-700 flex items-center gap-2 transition">
           <span id="auth-sync-dot" class="w-2 h-2 rounded-full bg-emerald-400 pulse-ring"></span>
-          <span id="auth-sync-label">Live Sync Active • Connect Cloud Host</span>
+          <span id="auth-sync-label">Live Sync • Connect Server</span>
         </button>
 
         <button onclick="openPrivacyModal()" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-medium text-amber-300 border border-slate-800 flex items-center gap-1.5 transition">
@@ -243,7 +243,7 @@
 
         <div class="mt-5 pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
           <span>Supports Hindi & English self-service</span>
-          <button onclick="openCloudHostModal()" class="text-blue-600 font-bold hover:underline">Configure Cloud Host URL ⚙️</button>
+          <button onclick="openCloudHostModal()" class="text-blue-600 font-bold hover:underline">Configure Live Server ⚙️</button>
         </div>
       </div>
     </div>
@@ -392,30 +392,99 @@
     </div>
   </div>
 
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
   <script>
     // ============================================================================
-    // 1. REAL-TIME HOST SYNC ENGINE (Firebase Realtime DB + Cross-Tab Fallback)
+    // 1. REAL-TIME SERVER SYNC ENGINE (Supabase Postgres + Realtime WebSockets)
     // ============================================================================
-    // Connected directly to Lynex Corporation's live Firebase Realtime Database
-    const DEFAULT_CLOUD_HOST_URL = "https://lynex-hr-live-default-rtdb.firebaseio.com";
-    const STORAGE_KEY_STATE = "lynex_hr_synced_state_v1";
-    const STORAGE_KEY_HOST = "lynex_hr_cloud_host_url";
+    // Every record (employee, leave request, grievance, notice ...) is stored as its
+    // own row on the server, so two devices editing or registering at the same time
+    // never overwrite each other. Changes are pushed to all open devices instantly.
+    //
+    // ONE-TIME SETUP: paste your Supabase project values below (see supabase-setup.sql),
+    // so every device that opens the app connects automatically.
+    const DEFAULT_SUPABASE_URL = "https://sokdrgezizgzoztkqjpv.supabase.co"; // Lynex HR live server
+    const DEFAULT_SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InNva2RyZ2V6aXpnem96dGtxanB2Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTY4NzA0MjAsImV4cCI6MjExMjQ0NjQyMH0.qXXB2tlcVPohVeZmMGubMTQk7mpEc9Td6dVZVmvMB_0"; // public anon key (safe to ship in the page)
+
+    const STORAGE_KEY_STATE = "lynex_hr_synced_state_v2";
+    const STORAGE_KEY_URL = "lynex_hr_server_url";
+    const STORAGE_KEY_KEY = "lynex_hr_server_key";
     const STORAGE_KEY_ROOM = "lynex_hr_cloud_room_id";
+    const SYNC_TABLE = "lynex_records";
+
+    // Order matters: employees are pushed before the records that reference them.
+    const SYNCED_COLLECTIONS = [
+      { name: "employees", key: "id" },
+      { name: "onboardingRecords", key: "empId" },
+      { name: "dailyWorkflow", key: "id" },
+      { name: "attendanceExceptions", key: "id" },
+      { name: "leaveRequests", key: "id" },
+      { name: "notices", key: "id" },
+      { name: "grievances", key: "id" },
+      { name: "driverOfflineQueue", key: "id" }
+    ];
+
+    function sanitizeRoom(v) {
+      return String(v || "").replace(/[^a-zA-Z0-9_-]/g, "") || "lynex-jaipur-hub";
+    }
+
+    // Remove leftovers from the previous (removed) sync provider
+    try {
+      localStorage.removeItem("lynex_hr_synced_state_v1");
+      localStorage.removeItem("lynex_hr_cloud_host_url");
+    } catch (e) {}
 
     const syncConfig = {
-      hostUrl: localStorage.getItem(STORAGE_KEY_HOST) || DEFAULT_CLOUD_HOST_URL,
-      roomId: localStorage.getItem(STORAGE_KEY_ROOM) || "lynex-jaipur-hub",
-      mode: "cloud", // "cloud" | "local" | "error"
-      lastUpdatedAt: Date.now(),
-      eventSource: null,
-      isApplyingRemote: false
+      url: (localStorage.getItem(STORAGE_KEY_URL) || DEFAULT_SUPABASE_URL || "").trim(),
+      anonKey: (localStorage.getItem(STORAGE_KEY_KEY) || DEFAULT_SUPABASE_ANON_KEY || "").trim(),
+      roomId: sanitizeRoom(localStorage.getItem(STORAGE_KEY_ROOM) || "lynex-jaipur-hub"),
+      client: null,
+      channel: null,
+      hasSynced: false,
+      cacheLoaded: false,
+      flushing: false,
+      flushAgain: false,
+      flushPromise: null,
+      retryTimer: null,
+      renderTimer: null,
+      lastSortKey: 0,
+      lastToastAt: 0,
+      snapshot: {},  // collection -> { recordKey: canonicalJson last known on server }
+      sortKeys: {}   // collection -> { recordKey: sort_key }
     };
+    SYNCED_COLLECTIONS.forEach(c => { syncConfig.snapshot[c.name] = {}; syncConfig.sortKeys[c.name] = {}; });
 
-    function getCloudEndpoint() {
-      if (!syncConfig.hostUrl) return "";
-      const cleanBase = syncConfig.hostUrl.replace(/\/+$/, "");
-      const cleanRoom = syncConfig.roomId.replace(/[^a-zA-Z0-9_-]/g, "") || "lynex-jaipur-hub";
-      return `${cleanBase}/workspaces/${cleanRoom}.json`;
+    // Canonical JSON (sorted keys) so local objects compare equal to what Postgres jsonb returns
+    function canon(v) {
+      if (v === undefined || v === null) return "null";
+      if (typeof v !== "object") return JSON.stringify(v);
+      if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
+      return "{" + Object.keys(v).filter(k => v[k] !== undefined).sort()
+        .map(k => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}";
+    }
+
+    function isServerConfigured() {
+      return !!(syncConfig.url && syncConfig.anonKey && window.supabase && window.supabase.createClient);
+    }
+
+    function recKey(c, rec) { return String(rec[c.key]); }
+
+    function getSort(c, rec) {
+      const s = syncConfig.sortKeys[c.name][recKey(c, rec)];
+      return s === undefined ? Infinity : s; // not yet on server = newest
+    }
+
+    function resortCollection(c) {
+      state[c.name].sort((a, b) => {
+        const sa = getSort(c, a), sb = getSort(c, b);
+        if (sa === sb) return 0;
+        return sa < sb ? 1 : -1;
+      });
+    }
+
+    function nextSortKey() {
+      syncConfig.lastSortKey = Math.max(Date.now(), syncConfig.lastSortKey + 1);
+      return syncConfig.lastSortKey;
     }
 
     function updateSyncStatusUI(statusText, tone = "emerald") {
@@ -436,175 +505,372 @@
       }
     }
 
-    function getSerializablePayload() {
-      return {
-        updatedAt: Date.now(),
-        employees: state.employees,
-        driverShiftStatus: state.driverShiftStatus,
-        driverOfflineQueue: state.driverOfflineQueue,
-        driverLeaveBalance: state.driverLeaveBalance,
-        dailyWorkflow: state.dailyWorkflow,
-        attendanceExceptions: state.attendanceExceptions,
-        leaveRequests: state.leaveRequests,
-        onboardingRecords: state.onboardingRecords,
-        notices: state.notices,
-        grievances: state.grievances
-      };
+    function liveLabel() { return `Live Sync (${syncConfig.roomId})`; }
+
+    // Offline / reload cache of the shared records
+    function saveLocalCache() {
+      try {
+        const p = { updatedAt: Date.now() };
+        SYNCED_COLLECTIONS.forEach(c => { p[c.name] = state[c.name]; });
+        localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(p));
+      } catch (e) {}
     }
 
-    function applyRemotePayload(data) {
-      if (!data || typeof data !== "object") return;
-      if (data.updatedAt && data.updatedAt <= syncConfig.lastUpdatedAt) return;
-
-      syncConfig.isApplyingRemote = true;
-      syncConfig.lastUpdatedAt = data.updatedAt || Date.now();
-
-      if (Array.isArray(data.employees) && data.employees.length > 0) state.employees = data.employees;
-      if (typeof data.driverShiftStatus === "string") state.driverShiftStatus = data.driverShiftStatus;
-      if (Array.isArray(data.driverOfflineQueue)) state.driverOfflineQueue = data.driverOfflineQueue;
-      if (data.driverLeaveBalance) state.driverLeaveBalance = data.driverLeaveBalance;
-      if (Array.isArray(data.dailyWorkflow)) state.dailyWorkflow = data.dailyWorkflow;
-      if (Array.isArray(data.attendanceExceptions)) state.attendanceExceptions = data.attendanceExceptions;
-      if (Array.isArray(data.leaveRequests)) state.leaveRequests = data.leaveRequests;
-      if (Array.isArray(data.onboardingRecords)) state.onboardingRecords = data.onboardingRecords;
-      if (Array.isArray(data.notices)) state.notices = data.notices;
-      if (Array.isArray(data.grievances)) state.grievances = data.grievances;
-
+    function loadLocalCache() {
       try {
-        localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(getSerializablePayload()));
-      } catch (e) {}
-
-      renderApp();
-      updateSyncStatusUI(
-        syncConfig.hostUrl ? `Cloud Live Sync (${syncConfig.roomId})` : "Live Multi-Tab Sync Active",
-        "emerald"
-      );
-      syncConfig.isApplyingRemote = false;
-    }
-
-    // Push local state mutations to both browser storage and remote cloud host
-    async function broadcastStateChange() {
-      if (syncConfig.isApplyingRemote) return;
-      const payload = getSerializablePayload();
-      syncConfig.lastUpdatedAt = payload.updatedAt;
-
-      // 1. Instant cross-tab & offline browser persistence
-      try {
-        localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(payload));
-      } catch (e) {}
-
-      // 2. Real-time push to Cloud Host (Firebase Realtime Database REST API)
-      const endpoint = getCloudEndpoint();
-      if (!endpoint) {
-        updateSyncStatusUI("Live Multi-Tab Sync • Connect Cloud Host", "emerald");
-        return;
-      }
-
-      try {
-        updateSyncStatusUI("Syncing to Cloud Host...", "amber");
-        const res = await fetch(endpoint, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
+        const raw = localStorage.getItem(STORAGE_KEY_STATE);
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        SYNCED_COLLECTIONS.forEach(c => {
+          if (Array.isArray(p[c.name]) && p[c.name].length) {
+            state[c.name].splice(0, state[c.name].length, ...p[c.name]);
+          }
         });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        syncConfig.mode = "cloud";
-        updateSyncStatusUI(`Cloud Live Sync (${syncConfig.roomId})`, "emerald");
-      } catch (err) {
-        syncConfig.mode = "error";
-        updateSyncStatusUI("Cloud Host Unreachable (Saved Locally)", "rose");
+      } catch (e) {}
+    }
+
+    // Re-render, but never while someone is typing in a field
+    function scheduleRender() {
+      clearTimeout(syncConfig.renderTimer);
+      syncConfig.renderTimer = setTimeout(() => {
+        if (!state.isAuthenticated) return;
+        const a = document.activeElement;
+        if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { scheduleRender(); return; }
+        renderApp();
+      }, 120);
+    }
+
+    // Give a record a new, unused ID (e.g. LNX-058 -> LNX-059) when another device took its ID first
+    function bumpRecordId(c, rec) {
+      const oldKey = recKey(c, rec);
+      const m = oldKey.match(/^(.*?)(\d+)$/);
+      if (!m) {
+        rec[c.key] = oldKey + "-" + Math.random().toString(36).slice(2, 6);
+      } else {
+        let n = parseInt(m[2], 10);
+        const width = m[2].length;
+        let candidate;
+        do {
+          n++;
+          candidate = m[1] + String(n).padStart(width, "0");
+        } while (
+          state[c.name].some(x => recKey(c, x) === candidate) ||
+          syncConfig.snapshot[c.name][candidate] !== undefined
+        );
+        rec[c.key] = candidate;
+      }
+      if (c.name === "employees") {
+        state.onboardingRecords.forEach(o => { if (o.empId === oldKey) o.empId = rec.id; });
+        if (state.currentUserId === oldKey) {
+          state.currentUserId = rec.id;
+          showToast(`Your Employee ID is ${rec.id} (${oldKey} was just taken by another registration).`, "amber");
+        }
+      }
+      scheduleRender();
+    }
+
+    // Apply one row received from the server. Returns true when the UI data changed.
+    function applyServerRecord(c, key, data, sortKey, adopt) {
+      const snap = syncConfig.snapshot[c.name];
+      const arr = state[c.name];
+      const incomingJson = canon(data);
+      const idx = arr.findIndex(x => recKey(c, x) === key);
+
+      if (idx >= 0) {
+        const localJson = canon(arr[idx]);
+        if (localJson === incomingJson) {            // our own echo / already identical
+          snap[key] = incomingJson;
+          syncConfig.sortKeys[c.name][key] = sortKey;
+          return false;
+        }
+        if (!adopt && snap[key] === undefined) {
+          // A record created on THIS device (not pushed yet) uses an ID someone else just took
+          bumpRecordId(c, arr[idx]);
+        } else if (!adopt && canon(arr[idx]) !== snap[key]) {
+          // We have an unsent local edit of this record: keep it, it will overwrite on push
+          snap[key] = incomingJson;
+          syncConfig.sortKeys[c.name][key] = sortKey;
+          return false;
+        } else {
+          arr[idx] = data;                           // take the server version
+          snap[key] = incomingJson;
+          syncConfig.sortKeys[c.name][key] = sortKey;
+          return true;
+        }
+      }
+      arr.push(data);                                // brand-new record from another device
+      snap[key] = incomingJson;
+      syncConfig.sortKeys[c.name][key] = sortKey;
+      resortCollection(c);
+      return true;
+    }
+
+    async function fetchAllRows() {
+      const db = syncConfig.client;
+      const all = [];
+      let from = 0;
+      while (true) {
+        const { data, error } = await db.from(SYNC_TABLE)
+          .select("collection,record_id,data,sort_key")
+          .eq("workspace", syncConfig.roomId)
+          .order("collection").order("record_id")
+          .range(from, from + 999);
+        if (error) throw error;
+        all.push(...data);
+        if (data.length < 1000) break;
+        from += 1000;
+      }
+      return all;
+    }
+
+    async function seedServer() {
+      const db = syncConfig.client;
+      const rows = [];
+      SYNCED_COLLECTIONS.forEach(c => {
+        state[c.name].forEach((rec, i) => {
+          rows.push({ workspace: syncConfig.roomId, collection: c.name, record_id: recKey(c, rec), data: rec, sort_key: -i });
+        });
+      });
+      for (let i = 0; i < rows.length; i += 200) {
+        const { error } = await db.from(SYNC_TABLE).upsert(rows.slice(i, i + 200), {
+          onConflict: "workspace,collection,record_id",
+          ignoreDuplicates: true // if another device seeds at the same moment, never overwrite it
+        });
+        if (error) throw error;
       }
     }
 
-    // Subscribe to real-time Server-Sent Events (SSE) from Firebase Realtime DB
-    async function connectToRealtimeHost() {
-      if (syncConfig.eventSource) {
-        syncConfig.eventSource.close();
-        syncConfig.eventSource = null;
-      }
-
-      // First restore any locally cached state
+    // Download everything from the server and merge it in; then push anything we only have locally
+    async function fullSync() {
+      if (!syncConfig.client) return;
       try {
-        const cached = localStorage.getItem(STORAGE_KEY_STATE);
-        if (cached) applyRemotePayload(JSON.parse(cached));
-      } catch (e) {}
-
-      const endpoint = getCloudEndpoint();
-      if (!endpoint) {
-        syncConfig.mode = "local";
-        updateSyncStatusUI("Live Multi-Tab Sync • Connect Cloud Host", "emerald");
-        return;
+        updateSyncStatusUI("Syncing with server...", "amber");
+        let rows = await fetchAllRows();
+        if (rows.length === 0) {
+          await seedServer();
+          rows = await fetchAllRows();
+        }
+        const first = !syncConfig.hasSynced;
+        const byColl = {};
+        rows.forEach(r => { (byColl[r.collection] = byColl[r.collection] || []).push(r); });
+        SYNCED_COLLECTIONS.forEach(c => {
+          (byColl[c.name] || []).forEach(r => applyServerRecord(c, r.record_id, r.data, r.sort_key, first));
+          resortCollection(c);
+        });
+        syncConfig.hasSynced = true;
+        saveLocalCache();
+        scheduleRender();
+        await flushToServer();            // upload records created while offline
+        syncConfig.mode = "cloud";
+        updateSyncStatusUI(liveLabel(), "emerald");
+      } catch (err) {
+        console.error("Lynex sync error:", err);
+        updateSyncStatusUI("Server error • check URL, key & setup SQL", "rose");
+        scheduleRetry();
       }
+    }
 
-      try {
-        updateSyncStatusUI("Connecting to Cloud Host...", "amber");
-        const initialRes = await fetch(endpoint);
-        if (initialRes.ok) {
-          const remoteData = await initialRes.json();
-          if (remoteData && remoteData.employees) {
-            applyRemotePayload(remoteData);
-          } else {
-            // Seed initial 57-employee database to the cloud host
-            await broadcastStateChange();
+    async function insertNewRecord(c, rec) {
+      const db = syncConfig.client;
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const key = recKey(c, rec);
+        const sk = nextSortKey();
+        const { error } = await db.from(SYNC_TABLE).insert({
+          workspace: syncConfig.roomId, collection: c.name, record_id: key, data: rec, sort_key: sk
+        });
+        if (!error) {
+          syncConfig.snapshot[c.name][key] = canon(rec);
+          syncConfig.sortKeys[c.name][key] = sk;
+          return;
+        }
+        if (error.code === "23505") { bumpRecordId(c, rec); continue; } // ID already taken: pick the next one
+        throw error;
+      }
+      throw new Error("Could not allocate a unique ID");
+    }
+
+    async function flushOnce() {
+      const db = syncConfig.client;
+      for (const c of SYNCED_COLLECTIONS) {
+        const snap = syncConfig.snapshot[c.name];
+        const updates = [];
+        for (const rec of state[c.name].slice().reverse()) {   // oldest first
+          const key = recKey(c, rec);
+          if (snap[key] === undefined) {
+            await insertNewRecord(c, rec);
+          } else if (snap[key] !== canon(rec)) {
+            updates.push(rec);
           }
         }
-
-        // Open real-time SSE stream so any remote edit updates immediately
-        const es = new EventSource(endpoint);
-        es.addEventListener("put", (event) => {
-          try {
-            const parsed = JSON.parse(event.data);
-            if (parsed && parsed.data) {
-              applyRemotePayload(parsed.data);
-            }
-          } catch (e) {}
-        });
-        es.onerror = () => {
-          updateSyncStatusUI("Reconnecting to Cloud Host...", "amber");
-        };
-        syncConfig.eventSource = es;
-        syncConfig.mode = "cloud";
-        updateSyncStatusUI(`Cloud Live Sync (${syncConfig.roomId})`, "emerald");
-      } catch (err) {
-        syncConfig.mode = "error";
-        updateSyncStatusUI("Cloud Host Error • Check URL/Rules", "rose");
+        if (updates.length) {
+          const rows = updates.map(rec => ({
+            workspace: syncConfig.roomId, collection: c.name, record_id: recKey(c, rec),
+            data: rec, sort_key: syncConfig.sortKeys[c.name][recKey(c, rec)]
+          }));
+          const { error } = await db.from(SYNC_TABLE).upsert(rows, { onConflict: "workspace,collection,record_id" });
+          if (error) throw error;
+          updates.forEach(rec => { snap[recKey(c, rec)] = canon(rec); });
+        }
       }
     }
 
-    // Listen for changes across open browser tabs in real time
-    window.addEventListener("storage", (event) => {
-      if (event.key === STORAGE_KEY_STATE && event.newValue) {
+    function flushToServer() {
+      if (!syncConfig.client || !syncConfig.hasSynced) return Promise.resolve();
+      if (syncConfig.flushing) { syncConfig.flushAgain = true; return syncConfig.flushPromise; }
+      syncConfig.flushing = true;
+      syncConfig.flushPromise = (async () => {
         try {
-          applyRemotePayload(JSON.parse(event.newValue));
-          showToast("Synced real-time update from another open session!", "blue");
-        } catch (e) {}
+          do { syncConfig.flushAgain = false; await flushOnce(); } while (syncConfig.flushAgain);
+        } finally {
+          syncConfig.flushing = false;
+        }
+      })();
+      return syncConfig.flushPromise;
+    }
+
+    function scheduleRetry() {
+      clearTimeout(syncConfig.retryTimer);
+      syncConfig.retryTimer = setTimeout(() => {
+        if (!syncConfig.client) return;
+        if (!syncConfig.hasSynced) fullSync(); else broadcastStateChange();
+      }, 6000);
+    }
+
+    // Called by every feature after it changes data (add employee, leave, attendance, ...)
+    async function broadcastStateChange() {
+      saveLocalCache();
+      if (!syncConfig.client) {
+        updateSyncStatusUI("Offline mode • Connect Server", "amber");
+        return;
       }
+      if (!syncConfig.hasSynced) return; // pushed automatically once the first sync completes
+      try {
+        updateSyncStatusUI("Saving to server...", "amber");
+        await flushToServer();
+        updateSyncStatusUI(liveLabel(), "emerald");
+      } catch (err) {
+        console.error("Lynex push error:", err);
+        updateSyncStatusUI("Server unreachable • saved on device, retrying", "rose");
+        scheduleRetry();
+      }
+    }
+
+    function handleRealtimeChange(payload) {
+      const row = payload && payload.new;
+      if (!row || !row.collection || payload.eventType === "DELETE") return;
+      const c = SYNCED_COLLECTIONS.find(x => x.name === row.collection);
+      if (!c) return;
+      const changed = applyServerRecord(c, row.record_id, row.data, row.sort_key, false);
+      if (changed) {
+        saveLocalCache();
+        scheduleRender();
+        updateSyncStatusUI(liveLabel(), "emerald");
+        const now = Date.now();
+        if (now - syncConfig.lastToastAt > 4000) {
+          syncConfig.lastToastAt = now;
+          showToast("Live update received from another device.", "blue");
+        }
+      }
+    }
+
+    // Connect (or reconnect) to the live server
+    async function connectToRealtimeHost() {
+      if (syncConfig.channel && syncConfig.client) {
+        try { syncConfig.client.removeChannel(syncConfig.channel); } catch (e) {}
+      }
+      syncConfig.channel = null;
+      syncConfig.client = null;
+      syncConfig.hasSynced = false;
+      clearTimeout(syncConfig.retryTimer);
+      SYNCED_COLLECTIONS.forEach(c => { syncConfig.snapshot[c.name] = {}; syncConfig.sortKeys[c.name] = {}; });
+
+      if (!syncConfig.cacheLoaded) {          // instant start from the last known data
+        syncConfig.cacheLoaded = true;
+        loadLocalCache();
+        scheduleRender();
+      }
+
+      if (!isServerConfigured()) {
+        updateSyncStatusUI(
+          syncConfig.url && syncConfig.anonKey ? "Server library not loaded • offline mode" : "Offline mode • Connect Server",
+          "amber"
+        );
+        return;
+      }
+
+      try {
+        updateSyncStatusUI("Connecting to server...", "amber");
+        const room = syncConfig.roomId;
+        syncConfig.client = window.supabase.createClient(syncConfig.url, syncConfig.anonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+          realtime: { params: { eventsPerSecond: 20 } }
+        });
+        syncConfig.channel = syncConfig.client
+          .channel("lynex-" + room)
+          .on("postgres_changes",
+              { event: "*", schema: "public", table: SYNC_TABLE, filter: `workspace=eq.${room}` },
+              handleRealtimeChange)
+          .subscribe(status => {
+            if (status === "SUBSCRIBED") {
+              fullSync();                      // first connect AND every reconnect: catch up on anything missed
+            } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+              updateSyncStatusUI("Reconnecting to server...", "amber");
+            }
+          });
+      } catch (err) {
+        console.error("Lynex connect error:", err);
+        updateSyncStatusUI("Server error • check URL & key", "rose");
+      }
+    }
+
+    // When the phone comes back online, push anything saved while offline
+    window.addEventListener("online", () => {
+      if (!syncConfig.client) return;
+      if (!syncConfig.hasSynced) fullSync(); else broadcastStateChange();
+    });
+
+    // No server configured: still keep multiple tabs of the same browser in step
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY_STATE || !event.newValue || syncConfig.client) return;
+      try {
+        const p = JSON.parse(event.newValue);
+        SYNCED_COLLECTIONS.forEach(c => {
+          if (Array.isArray(p[c.name])) state[c.name].splice(0, state[c.name].length, ...p[c.name]);
+        });
+        scheduleRender();
+        showToast("Synced update from another open tab.", "blue");
+      } catch (e) {}
     });
 
     function openCloudHostModal() {
+      const esc = s => String(s || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
       openModal(
         "Real-Time Server Synchronization",
-        "Connect LYNEX HR to an Online Cloud Host",
+        "Connect LYNEX HR to the Live Server",
         `
           <form onsubmit="saveCloudHostSettings(event)" class="space-y-3.5 text-xs">
             <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 leading-relaxed">
-              <strong>How Real-Time Sync Works:</strong> Paste a free <strong>Firebase Realtime Database URL</strong> below so every browser, mobile phone, and hosted GitHub Pages visitor syncs live in real time.
+              <strong>How Real-Time Sync Works:</strong> Every employee, leave request, attendance fix and notice is saved on your live server the moment it changes, and appears on every other logged-in device within about a second. Run <code>supabase-setup.sql</code> once in your server's SQL editor, then paste the project URL and public key below.
             </div>
             <div>
-              <label class="block font-bold text-slate-700 mb-1">Firebase Realtime Database URL</label>
-              <input id="cfg-host-url" type="url" value="${syncConfig.hostUrl}" placeholder="https://your-project-default-rtdb.firebaseio.com" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-600 outline-none" />
-              <p class="text-[11px] text-slate-500 mt-1">Leave blank to use instant Local & Multi-Tab Browser Sync.</p>
+              <label class="block font-bold text-slate-700 mb-1">Server Project URL</label>
+              <input id="cfg-host-url" type="url" value="${esc(syncConfig.url)}" placeholder="https://your-project.supabase.co" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-600 outline-none" />
+            </div>
+            <div>
+              <label class="block font-bold text-slate-700 mb-1">Public (anon) API Key</label>
+              <input id="cfg-host-key" type="text" value="${esc(syncConfig.anonKey)}" placeholder="eyJhbGciOi..." class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-600 outline-none" />
+              <p class="text-[11px] text-slate-500 mt-1">Settings saved here apply to this device only. The live server is already built into this app, so you normally don't need to change anything here.</p>
             </div>
             <div>
               <label class="block font-bold text-slate-700 mb-1">Company Workspace / Channel ID</label>
-              <input id="cfg-room-id" type="text" required value="${syncConfig.roomId}" placeholder="lynex-jaipur-hub" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-600 outline-none" />
+              <input id="cfg-room-id" type="text" required value="${esc(syncConfig.roomId)}" placeholder="lynex-jaipur-hub" class="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-blue-600 outline-none" />
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
               <button type="submit" class="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold transition">
                 Save & Connect Live Sync
               </button>
               <button type="button" onclick="forcePushNow()" class="py-2.5 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition">
-                Push Data Now
+                Re-sync Now
               </button>
             </div>
           </form>
@@ -614,22 +880,25 @@
 
     async function saveCloudHostSettings(e) {
       e.preventDefault();
-      syncConfig.hostUrl = document.getElementById("cfg-host-url").value.trim();
-      syncConfig.roomId = document.getElementById("cfg-room-id").value.trim() || "lynex-jaipur-hub";
-      localStorage.setItem(STORAGE_KEY_HOST, syncConfig.hostUrl);
+      syncConfig.url = document.getElementById("cfg-host-url").value.trim().replace(/\/+$/, "");
+      syncConfig.anonKey = document.getElementById("cfg-host-key").value.trim();
+      syncConfig.roomId = sanitizeRoom(document.getElementById("cfg-room-id").value);
+      localStorage.setItem(STORAGE_KEY_URL, syncConfig.url);
+      localStorage.setItem(STORAGE_KEY_KEY, syncConfig.anonKey);
       localStorage.setItem(STORAGE_KEY_ROOM, syncConfig.roomId);
       closeModal();
       await connectToRealtimeHost();
       showToast(
-        syncConfig.hostUrl ? "Connected to real-time cloud host!" : "Switched to local multi-tab real-time sync.",
-        "emerald"
+        isServerConfigured() ? "Connecting to the live server..." : "Server URL and key are required for live sync.",
+        isServerConfigured() ? "emerald" : "amber"
       );
     }
 
     async function forcePushNow() {
-      await broadcastStateChange();
+      if (!syncConfig.client) { showToast("Not connected to a server yet.", "amber"); return; }
+      await fullSync();
       closeModal();
-      showToast("All 57 employee records & workflows pushed to sync host!", "emerald");
+      showToast("Re-synced with the live server.", "emerald");
     }
 
     // ============================================================================
@@ -978,8 +1247,10 @@
       authenticateEmployee(matched, `Welcome back, ${matched.name} (${matched.id})!`);
     }
 
-    function handleRegisterSubmit(e) {
+    async function handleRegisterSubmit(e) {
       e.preventDefault();
+      const submitBtn = e.submitter || null;
+      if (submitBtn) submitBtn.disabled = true;
       const name = document.getElementById('reg-name').value.trim();
       const phone = document.getElementById('reg-phone').value.trim();
       const dept = document.getElementById('reg-dept').value;
@@ -995,7 +1266,11 @@
         return;
       }
 
-      const nextNum = state.employees.length + 1;
+      const maxNum = state.employees.reduce((m, x) => {
+        const n = parseInt(String(x.id).replace(/\D/g, ''), 10);
+        return isNaN(n) ? m : Math.max(m, n);
+      }, 0);
+      const nextNum = maxNum + 1;
       const newId = `LNX-${String(nextNum).padStart(3, '0')}`;
       const isDriver = dept === 'Drivers & Delivery';
       const isWhs = dept === 'Warehouse & Loading';
@@ -1039,8 +1314,10 @@
       });
 
       document.getElementById('register-form-panel').reset();
-      broadcastStateChange();
-      authenticateEmployee(newEmp, `Registered & Synced! Your Employee ID is ${newId}.`);
+      // Wait (max 8s) for the server to confirm the ID; if another device took it, a new one is assigned
+      await Promise.race([broadcastStateChange(), new Promise(r => setTimeout(r, 8000))]);
+      if (submitBtn) submitBtn.disabled = false;
+      authenticateEmployee(newEmp, `Registered & Synced! Your Employee ID is ${newEmp.id}.`);
     }
 
     function authenticateEmployee(emp, welcomeMsg) {
@@ -2261,7 +2538,7 @@
         });
         if (syncedCount > 0) {
           broadcastStateChange();
-          showToast(`${syncedCount} offline driver update(s) synced to cloud host & Dispatch!`, 'emerald');
+          showToast(`${syncedCount} offline driver update(s) synced to live server & Dispatch!`, 'emerald');
         }
       } else {
         showToast(mode === 'offline' ? 'Entered Highway Dead Zone — Offline storage active.' : 'Weak cellular signal — Updates queued safely on device.', 'amber');
